@@ -9,7 +9,7 @@ Every asset included in this repository is **100% original** and generated speci
 
 | Category | Location | Count | Creation Method | License |
 |---|---|---|---|---|
-| PBR Albedo / Normal / Mask Maps (512×512 PNG & 256×256 PNG) | `Assets/Resources/Textures/*.png` | 30 files | Procedurally synthesized via `tools/gen_textures.py` (tileable multi-octave FBM, height-to-normal, metallic/AO/smoothness mask maps) | MIT (Project Original) |
+| PBR Albedo / Normal / Mask Maps (512×512 PNG & 256×256 PNG) | `Assets/Resources/Textures/*.png` | 34 files | Procedurally synthesized via `tools/gen_textures.py` (tileable multi-octave FBM, height-to-normal, metallic/AO/smoothness mask maps) | MIT (Project Original) |
 | VFX & HUD Sprites (RGBA PNG) | `Assets/Resources/Sprites/*.png` | 5 files | Procedurally drawn via `tools/gen_textures.py` (`Crosshair`, `MuzzleFlash`, `FogPuff`, `RainDrop`, `BloodSplatter`) | MIT (Project Original) |
 | App Icon & UI Branding Art (PNG) | `Assets/Icon.png`, `Assets/Resources/UI/*.png` | 4 files | Procedurally illustrated via `tools/gen_textures.py` (`Icon` 1024×1024, `SplashScreen` 1280×720, `TitleBackdrop` 1280×720, `NoiseOverlay` 256×256) | MIT (Project Original) |
 | 3D Environment, Prop, Pickup & Weapon Meshes (OBJ) | `Assets/Resources/Models/*.obj` | 16 files | Procedurally constructed with UVs and face normals via `tools/gen_models.py` | MIT (Project Original) |
