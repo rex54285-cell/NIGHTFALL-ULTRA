@@ -1,41 +1,130 @@
+using System;
 using System.IO;
 using UnityEditor;
 using UnityEditor.Build;
+using UnityEditor.Build.Reporting;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
 
-public static class BuildScript {
+public static class BuildScript
+{
+    public const string ProductName = "Nightfall Ultra";
+    public const string PackageId = "com.nightfallstudio.nightfallultra";
+    public const string BundleVersion = "0.3.0";
+    public const int AndroidVersionCode = 3;
+
     [MenuItem("Nightfall/1. Setup Project")]
-    public static void Setup() {
-        Directory.CreateDirectory("Assets/Resources"); Directory.CreateDirectory("Assets/Settings"); AssetDatabase.Refresh();
-        var data = ScriptableObject.CreateInstance<UniversalRendererData>();
-        AssetDatabase.CreateAsset(data, "Assets/Settings/Renderer.asset");
-        var urp = UniversalRenderPipelineAsset.Create(data);
-        urp.supportsHDR = true;
-        AssetDatabase.CreateAsset(urp, "Assets/Settings/URP.asset");
-        GraphicsSettings.defaultRenderPipeline = urp; QualitySettings.renderPipeline = urp;
-        AssetDatabase.CreateAsset(new Material(Shader.Find("Universal Render Pipeline/Lit")), "Assets/Resources/Base.mat");
-        LookBuilder.Build(urp, data);
-        PlayerSettings.bundleVersion = "0.2.0"; PlayerSettings.Android.bundleVersionCode = 2;
-        var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene);
-        EditorSceneManager.SaveScene(scene, "Assets/Main.unity");
-        EditorBuildSettings.scenes = new[] { new EditorBuildSettingsScene("Assets/Main.unity", true) };
-        PlayerSettings.productName = "Nightfall Ultra";
-        PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Android, "com.example.nightfallultra");
+    public static void Setup()
+    {
+        Directory.CreateDirectory("Assets/Resources/Settings");
+        Directory.CreateDirectory("Assets/Resources/Materials");
+        AssetDatabase.Refresh();
+
+        LookBuilder.BuildAll(out UniversalRenderPipelineAsset highUrp, out _);
+
+        GraphicsSettings.defaultRenderPipeline = highUrp;
+        QualitySettings.renderPipeline = highUrp;
+
+        const string scenePath = "Assets/Main.unity";
+        if (!File.Exists(scenePath))
+        {
+            var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            EditorSceneManager.SaveScene(scene, scenePath);
+        }
+        EditorBuildSettings.scenes = new[] { new EditorBuildSettingsScene(scenePath, true) };
+
+        PlayerSettings.companyName = "Nightfall Studio";
+        PlayerSettings.productName = ProductName;
+        PlayerSettings.bundleVersion = BundleVersion;
+        PlayerSettings.Android.bundleVersionCode = AndroidVersionCode;
+        PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Android, PackageId);
         PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android, ScriptingImplementation.IL2CPP);
         PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
+        PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel26;
+        PlayerSettings.Android.targetSdkVersion = AndroidSdkVersions.AndroidApiLevel34;
+        PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new[] { GraphicsDeviceType.Vulkan, GraphicsDeviceType.OpenGLES3 });
+        PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
         PlayerSettings.defaultInterfaceOrientation = UIOrientation.LandscapeLeft;
+        PlayerSettings.allowedAutorotateToPortrait = false;
+        PlayerSettings.allowedAutorotateToPortraitUpsideDown = false;
+        PlayerSettings.allowedAutorotateToLandscapeLeft = true;
+        PlayerSettings.allowedAutorotateToLandscapeRight = true;
+        PlayerSettings.Android.blitType = AndroidBlitType.Auto;
+
         AssetDatabase.SaveAssets();
+        Debug.Log("[Nightfall BuildScript] Project setup complete (v0.3.0, Android ARM64, URP 17).");
     }
-    [MenuItem("Nightfall/2. Build APK")]
-    public static void Android() {
+
+    [MenuItem("Nightfall/2. Build Android APK")]
+    public static void Android()
+    {
         Setup();
-        var args = System.Environment.GetCommandLineArgs();
-        int i = System.Array.IndexOf(args, "-customBuildPath");
-        var path = i >= 0 ? args[i + 1] : "build/Android/NightfallUltra.apk";
-        var report = BuildPipeline.BuildPlayer(EditorBuildSettings.scenes, path, BuildTarget.Android, BuildOptions.None);
-        if (report.summary.result != UnityEditor.Build.Reporting.BuildResult.Succeeded) throw new System.Exception("Build failed");
+        EditorUserBuildSettings.buildAppBundle = false;
+        string path = ResolveBuildPath("build/Android/NightfallUltra_v0.3.0.apk");
+        RunBuild(path);
+    }
+
+    [MenuItem("Nightfall/3. Build Android AAB")]
+    public static void AndroidAAB()
+    {
+        Setup();
+        EditorUserBuildSettings.buildAppBundle = true;
+        string path = ResolveBuildPath("build/Android/NightfallUltra_v0.3.0.aab");
+        RunBuild(path);
+    }
+
+    [MenuItem("Nightfall/4. Run Project Self-Check")]
+    public static void SelfCheck()
+    {
+        string[] requiredPaths =
+        {
+            "Assets/Icon.png",
+            "Assets/Resources/UI/SplashScreen.png",
+            "Assets/Resources/UI/TitleBackdrop.png",
+            "Assets/Resources/Textures/Concrete_albedo.png",
+            "Assets/Resources/Textures/Cobblestone_albedo.png",
+            "Assets/Resources/Textures/Brick_albedo.png",
+            "Assets/Resources/Audio/ambience_rain.wav",
+            "Assets/Resources/Audio/sfx_pistol.wav",
+            "Assets/Resources/Models/VillageHouse.obj",
+            "Assets/Resources/Models/Characters/EnemyBruteBoss.obj",
+            "Assets/Shaders/WetPuddle.shader",
+            "Assets/Shaders/VolumetricCone.shader",
+            "Assets/Shaders/HorrorFogCard.shader"
+        };
+
+        int missing = 0;
+        foreach (var p in requiredPaths)
+        {
+            if (!File.Exists(p))
+            {
+                Debug.LogWarning($"[Nightfall SelfCheck] Missing: {p}");
+                missing++;
+            }
+        }
+        Debug.Log(missing == 0
+            ? "[Nightfall SelfCheck] PASS — all required core assets found."
+            : $"[Nightfall SelfCheck] WARN — {missing} asset(s) missing.");
+    }
+
+    static string ResolveBuildPath(string fallback)
+    {
+        var args = Environment.GetCommandLineArgs();
+        int idx = Array.IndexOf(args, "-customBuildPath");
+        string outPath = (idx >= 0 && idx + 1 < args.Length) ? args[idx + 1] : fallback;
+        string dir = Path.GetDirectoryName(outPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        return outPath;
+    }
+
+    static void RunBuild(string outputPath)
+    {
+        var report = BuildPipeline.BuildPlayer(
+            EditorBuildSettings.scenes, outputPath, BuildTarget.Android, BuildOptions.None);
+        if (report.summary.result != BuildResult.Succeeded)
+            throw new Exception($"Android build failed: {report.summary.result} (errors: {report.summary.totalErrors})");
+        Debug.Log($"[Nightfall BuildScript] Build succeeded: {outputPath} ({report.summary.totalSize / (1024f * 1024f):F1} MB)");
     }
 }

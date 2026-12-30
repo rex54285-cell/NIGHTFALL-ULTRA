@@ -1,19 +1,89 @@
-name: Android
-on: [push, workflow_dispatch]
+name: Android ARM64 Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      build_format:
+        description: 'Android output format'
+        required: true
+        default: 'apk'
+        type: choice
+        options:
+          - apk
+          - aab
+
+permissions:
+  contents: read
+
 jobs:
-  build:
+  validate:
+    name: Validate Repository Structure
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with: { lfs: true }
-      - uses: game-ci/unity-builder@v4
+        with:
+          lfs: true
+      - name: Verify core Unity folders and LFS assets
+        run: |
+          test -f ProjectSettings/ProjectVersion.txt
+          test -f Packages/manifest.json
+          test -f Assets/Editor/BuildScript.cs
+          test -f Assets/Scripts/GameManager.cs
+          echo "Unity version: $(cat ProjectSettings/ProjectVersion.txt)"
+          echo "Assets count: $(find Assets -type f | wc -l)"
+
+  build-android:
+    name: Build Android ARM64 (${{ github.event.inputs.build_format || 'apk' }})
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Check Unity License Secrets
+        id: check_secrets
+        env:
+          HAS_LICENSE: ${{ secrets.UNITY_LICENSE != '' }}
+        run: |
+          if [ "$HAS_LICENSE" != "true" ]; then
+            echo "::warning::UNITY_LICENSE secret is not configured. Skipping Unity Editor compilation. See docs/SETUP_AND_BUILD.md for activation instructions."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache Unity Library
+        if: steps.check_secrets.outputs.enabled == 'true'
+        uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-Android-6000.0.32f1-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
+          restore-keys: |
+            Library-Android-6000.0.32f1-
+
+      - name: Build Unity Android ARM64
+        if: steps.check_secrets.outputs.enabled == 'true'
+        uses: game-ci/unity-builder@v4
         env:
           UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         with:
+          unityVersion: 6000.0.32f1
           targetPlatform: Android
-          buildMethod: BuildScript.Android
+          buildMethod: ${{ github.event.inputs.build_format == 'aab' && 'BuildScript.AndroidAAB' || 'BuildScript.Android' }}
+          customParameters: -buildTarget Android
+          androidExportType: ${{ github.event.inputs.build_format == 'aab' && 'androidAppBundle' || 'androidPackage' }}
           allowDirtyBuild: true
-      - uses: actions/upload-artifact@v4
-        with: { name: apk, path: build }
+
+      - name: Upload Android Build Artifact
+        if: steps.check_secrets.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: NightfallUltra-Android-ARM64-${{ github.event.inputs.build_format || 'apk' }}
+          path: build/Android/
+          if-no-files-found: error

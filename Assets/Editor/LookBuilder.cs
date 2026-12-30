@@ -5,80 +5,284 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
 
-public static class LookBuilder {
-    const int N = 1024;
-    public static void Build(UniversalRenderPipelineAsset urp, UniversalRendererData data) {
-        Mat("Concrete", new Color(.4f, .39f, .37f), 0, .2f);
-        Mat("Brick", new Color(.36f, .17f, .12f), 1, .12f);
-        Mat("Wood", new Color(.27f, .17f, .09f), 2, .25f);
-        Mat("Wet", new Color(.12f, .12f, .13f), 0, .85f);
-        var rain = new Material(Shader.Find("Universal Render Pipeline/Particles/Unlit"));
-        rain.SetColor("_BaseColor", new Color(.3f, .36f, .45f));
-        AssetDatabase.CreateAsset(rain, "Assets/Resources/Rain.mat");
+/// <summary>
+/// Configures URP 17.0.3 quality tier assets (Low/Medium/High/Ultra), PBR materials
+/// backed by the real procedural textures in Assets/Resources/Textures/, Android ASTC
+/// texture compression, audio import presets, post-processing VolumeProfile, icon, and splash.
+/// </summary>
+public static class LookBuilder
+{
+    static readonly string[] MaterialNames =
+    {
+        "Concrete", "Cobblestone", "Brick", "Wood", "Plaster",
+        "RoofSlate", "MudGround", "RustedMetal", "MossStone",
+        "WetPuddle", "SkinInfected", "FabricCoat"
+    };
 
-        var p = ScriptableObject.CreateInstance<VolumeProfile>();
-        AssetDatabase.CreateAsset(p, "Assets/Resources/Look.asset");
-        p.Add<Tonemapping>(true).mode.value = TonemappingMode.ACES;
-        var c = p.Add<ColorAdjustments>(true); c.postExposure.value = .3f; c.contrast.value = 15; c.saturation.value = -18;
-        var b = p.Add<Bloom>(true); b.intensity.value = .6f; b.threshold.value = 1;
-        p.Add<Vignette>(true).intensity.value = .32f;
-        foreach (var comp in p.components) AssetDatabase.AddObjectToAsset(comp, p);
+    public static void BuildAll(out UniversalRenderPipelineAsset highAsset, out UniversalRendererData rendererData)
+    {
+        Directory.CreateDirectory("Assets/Resources/Materials");
+        Directory.CreateDirectory("Assets/Resources/Settings");
+        AssetDatabase.Refresh();
 
-        data.postProcessData = AssetDatabase.LoadAssetAtPath<PostProcessData>("Packages/com.unity.render-pipelines.universal/Runtime/Data/PostProcessData.asset");
-        var type = typeof(UniversalRendererData).Assembly.GetType("UnityEngine.Rendering.Universal.ScreenSpaceAmbientOcclusion");
-        var ssao = (ScriptableRendererFeature)ScriptableObject.CreateInstance(type);
-        ssao.name = "SSAO"; AssetDatabase.AddObjectToAsset(ssao, data); data.rendererFeatures.Add(ssao);
+        ConfigureTextureImporters();
+        ConfigureAudioImporters();
+        BuildPbrMaterials();
+        BuildRainMaterial();
+
+        rendererData = CreateRendererWithSSAO("Assets/Resources/Settings/Renderer.asset");
+        CreateTierAsset("URP_Low", rendererData, scale: 0.65f, shadowDist: 0f, shadowRes: 512, msaa: 1, maxLights: 1, softShadows: false, hdr: false);
+        CreateTierAsset("URP_Medium", rendererData, scale: 0.80f, shadowDist: 22f, shadowRes: 1024, msaa: 2, maxLights: 2, softShadows: true, hdr: true);
+        highAsset = CreateTierAsset("URP_High", rendererData, scale: 0.90f, shadowDist: 38f, shadowRes: 2048, msaa: 2, maxLights: 4, softShadows: true, hdr: true);
+        CreateTierAsset("URP_Ultra", rendererData, scale: 1.00f, shadowDist: 65f, shadowRes: 4096, msaa: 4, maxLights: 8, softShadows: true, hdr: true);
+
+        BuildPostProcessingProfile("Assets/Resources/Look.asset");
+        ApplyIconAndSplash();
+
+        AssetDatabase.SaveAssets();
+        AssetDatabase.Refresh();
+    }
+
+    static UniversalRendererData CreateRendererWithSSAO(string path)
+    {
+        var data = AssetDatabase.LoadAssetAtPath<UniversalRendererData>(path);
+        if (data == null)
+        {
+            data = ScriptableObject.CreateInstance<UniversalRendererData>();
+            AssetDatabase.CreateAsset(data, path);
+        }
+
+        data.postProcessData = AssetDatabase.LoadAssetAtPath<PostProcessData>(
+            "Packages/com.unity.render-pipelines.universal/Runtime/Data/PostProcessData.asset");
+
+        bool hasSsao = data.rendererFeatures.Exists(f => f != null && f.name == "SSAO");
+        if (!hasSsao)
+        {
+            var ssaoType = typeof(UniversalRendererData).Assembly.GetType("UnityEngine.Rendering.Universal.ScreenSpaceAmbientOcclusion");
+            if (ssaoType != null)
+            {
+                var ssao = (ScriptableRendererFeature)ScriptableObject.CreateInstance(ssaoType);
+                ssao.name = "SSAO";
+                AssetDatabase.AddObjectToAsset(ssao, data);
+                data.rendererFeatures.Add(ssao);
+            }
+        }
+        EditorUtility.SetDirty(data);
+        return data;
+    }
+
+    static UniversalRenderPipelineAsset CreateTierAsset(
+        string name, UniversalRendererData data, float scale, float shadowDist,
+        int shadowRes, int msaa, int maxLights, bool softShadows, bool hdr)
+    {
+        string path = $"Assets/Resources/Settings/{name}.asset";
+        var urp = AssetDatabase.LoadAssetAtPath<UniversalRenderPipelineAsset>(path);
+        if (urp == null)
+        {
+            urp = UniversalRenderPipelineAsset.Create(data);
+            AssetDatabase.CreateAsset(urp, path);
+        }
+
+        urp.supportsHDR = hdr;
+        urp.renderScale = scale;
+        urp.shadowDistance = shadowDist;
+        urp.msaaSampleCount = msaa;
+        urp.maxAdditionalLightsCount = maxLights;
 
         var so = new SerializedObject(urp);
-        so.FindProperty("m_AdditionalLightShadowsSupported").boolValue = true;
-        so.FindProperty("m_SoftShadowsSupported").boolValue = true;
+        SetInt(so, "m_MainLightShadowmapResolution", shadowRes);
+        SetInt(so, "m_AdditionalLightsShadowmapResolution", shadowRes);
+        SetBool(so, "m_SoftShadowsSupported", softShadows);
+        SetBool(so, "m_AdditionalLightShadowsSupported", shadowDist > 0f);
         so.ApplyModifiedPropertiesWithoutUndo();
-        EditorUtility.SetDirty(urp); EditorUtility.SetDirty(data); EditorUtility.SetDirty(p);
 
-        var icon = new Texture2D(512, 512);
-        for (int x = 0; x < 512; x++) for (int y = 0; y < 512; y++) {
-            float d = Vector2.Distance(new Vector2(x, y), new Vector2(256, 256));
-            float moon = Vector2.Distance(new Vector2(x, y), new Vector2(330, 310));
-            icon.SetPixel(x, y, d < 170 && moon > 140 ? new Color(.75f, .06f, .04f) : new Color(.03f, .04f, .07f));
-        }
-        var tex = Save(icon, "Assets/Icon.png", false);
-        PlayerSettings.SetIcons(NamedBuildTarget.Unknown, new[] { tex }, IconKind.Any);
+        EditorUtility.SetDirty(urp);
+        return urp;
     }
 
-    static float Hash(int x, int y) => Mathf.Repeat(Mathf.Sin(x * 127.1f + y * 311.7f) * 43758.5f, 1);
-    static float Noise(float x, float y, int period, int periodY) {   // tileable value noise
-        int i = (int)x, j = (int)y; float fx = x - i, fy = y - j;
-        fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
-        int i1 = (i + 1) % period, j1 = (j + 1) % periodY; i %= period; j %= periodY;
-        return Mathf.Lerp(Mathf.Lerp(Hash(i, j), Hash(i1, j), fx), Mathf.Lerp(Hash(i, j1), Hash(i1, j1), fx), fy);
+    static void SetInt(SerializedObject so, string prop, int val)
+    {
+        var p = so.FindProperty(prop);
+        if (p != null) p.intValue = val;
     }
-    static void Mat(string name, Color col, int kind, float smooth) {
-        var h = new float[N, N];
-        for (int x = 0; x < N; x++) for (int y = 0; y < N; y++) {
-            float u = (float)x / N, v = (float)y / N, n = 0, a = .5f;
-            for (int f = 8; f <= 128; f *= 2, a *= .5f) n += a * Noise(u * f, v * (kind == 2 ? 4 : f), f, kind == 2 ? 4 : f);
-            if (kind == 1 && (Mathf.Repeat(v * 8, 1) < .1f || Mathf.Repeat(u * 4 + (int)(v * 8) % 2 * .5f, 1) < .05f)) n = n * .3f + 1f;
-            if (kind == 2 && Mathf.Repeat(u * 6, 1) < .03f) n = 0;
-            h[x, y] = n;
-        }
-        var albedo = new Texture2D(N, N); var normal = new Texture2D(N, N);
-        for (int x = 0; x < N; x++) for (int y = 0; y < N; y++) {
-            var c = col * (.45f + h[x, y]); c.a = 1; albedo.SetPixel(x, y, c);
-            var d = new Vector3((h[(x + N - 1) % N, y] - h[(x + 1) % N, y]) * 3, (h[x, (y + N - 1) % N] - h[x, (y + 1) % N]) * 3, 1).normalized;
-            normal.SetPixel(x, y, new Color(d.x * .5f + .5f, d.y * .5f + .5f, d.z * .5f + .5f));
-        }
-        var m = new Material(Shader.Find("Universal Render Pipeline/Lit"));
-        m.SetTexture("_BaseMap", Save(albedo, $"Assets/Textures/{name}_albedo.png", false));
-        m.SetTexture("_BumpMap", Save(normal, $"Assets/Textures/{name}_normal.png", true));
-        m.EnableKeyword("_NORMALMAP"); m.SetFloat("_Smoothness", smooth);
-        AssetDatabase.CreateAsset(m, $"Assets/Resources/{name}.mat");
+
+    static void SetBool(SerializedObject so, string prop, bool val)
+    {
+        var p = so.FindProperty(prop);
+        if (p != null) p.boolValue = val;
     }
-    static Texture2D Save(Texture2D t, string path, bool isNormal) {
-        Directory.CreateDirectory(Path.GetDirectoryName(path));
-        File.WriteAllBytes(path, t.EncodeToPNG()); AssetDatabase.ImportAsset(path);
-        var im = (TextureImporter)AssetImporter.GetAtPath(path);
-        im.textureType = isNormal ? TextureImporterType.NormalMap : TextureImporterType.Default;
-        im.maxTextureSize = 1024; im.anisoLevel = 4; im.SaveAndReimport();
-        return AssetDatabase.LoadAssetAtPath<Texture2D>(path);
+
+    static void ConfigureTextureImporters()
+    {
+        string[] folders = { "Assets/Resources/Textures", "Assets/Resources/Sprites", "Assets/Resources/UI" };
+        foreach (var folder in folders)
+        {
+            if (!Directory.Exists(folder)) continue;
+            foreach (var file in Directory.GetFiles(folder, "*.png"))
+            {
+                string path = file.Replace("\\", "/");
+                var imp = AssetImporter.GetAtPath(path) as TextureImporter;
+                if (imp == null) continue;
+
+                bool isNormal = path.EndsWith("_normal.png");
+                bool isMask = path.EndsWith("_mask.png");
+                bool isUi = folder.EndsWith("/UI");
+                bool isSprite = folder.EndsWith("/Sprites");
+
+                imp.textureType = isNormal ? TextureImporterType.NormalMap : TextureImporterType.Default;
+                imp.sRGBTexture = !(isNormal || isMask);
+                imp.maxTextureSize = isUi ? 1280 : 1024;
+                imp.anisoLevel = (isUi || isSprite) ? 1 : 4;
+                imp.mipmapEnabled = !(isUi || isSprite);
+                imp.alphaIsTransparency = isSprite;
+                imp.wrapMode = isUi ? TextureWrapMode.Clamp : TextureWrapMode.Repeat;
+
+                var android = imp.GetPlatformTextureSettings("Android");
+                android.overridden = true;
+                android.maxTextureSize = imp.maxTextureSize;
+                android.format = isNormal ? TextureImporterFormat.ASTC_6x6 : TextureImporterFormat.ASTC_6x6;
+                imp.SetPlatformTextureSettings(android);
+
+                imp.SaveAndReimport();
+            }
+        }
+    }
+
+    static void ConfigureAudioImporters()
+    {
+        string folder = "Assets/Resources/Audio";
+        if (!Directory.Exists(folder)) return;
+        foreach (var file in Directory.GetFiles(folder, "*.wav"))
+        {
+            string path = file.Replace("\\", "/");
+            var imp = AssetImporter.GetAtPath(path) as AudioImporter;
+            if (imp == null) continue;
+            bool isAmbience = path.Contains("ambience_");
+            var settings = imp.defaultSampleSettings;
+            settings.loadType = isAmbience ? AudioClipLoadType.Streaming : AudioClipLoadType.DecompressOnLoad;
+            settings.compressionFormat = isAmbience ? AudioCompressionFormat.Vorbis : AudioCompressionFormat.ADPCM;
+            settings.quality = 0.7f;
+            imp.defaultSampleSettings = settings;
+            imp.forceToMono = true;
+            imp.SaveAndReimport();
+        }
+    }
+
+    static void BuildPbrMaterials()
+    {
+        var lit = Shader.Find("Universal Render Pipeline/Lit");
+        if (lit == null) return;
+
+        foreach (var name in MaterialNames)
+        {
+            string matPath = $"Assets/Resources/Materials/{name}.mat";
+            var mat = AssetDatabase.LoadAssetAtPath<Material>(matPath);
+            if (mat == null)
+            {
+                mat = new Material(lit);
+                AssetDatabase.CreateAsset(mat, matPath);
+            }
+
+            var albedo = AssetDatabase.LoadAssetAtPath<Texture2D>($"Assets/Resources/Textures/{name}_albedo.png");
+            var normal = AssetDatabase.LoadAssetAtPath<Texture2D>($"Assets/Resources/Textures/{name}_normal.png");
+            var mask = AssetDatabase.LoadAssetAtPath<Texture2D>($"Assets/Resources/Textures/{name}_mask.png");
+
+            if (albedo != null) mat.SetTexture("_BaseMap", albedo);
+            if (normal != null)
+            {
+                mat.SetTexture("_BumpMap", normal);
+                mat.EnableKeyword("_NORMALMAP");
+            }
+            if (mask != null)
+            {
+                mat.SetTexture("_MetallicGlossMap", mask);
+                mat.SetTexture("_OcclusionMap", mask);
+                mat.EnableKeyword("_METALLICSPECGLOSSMAP");
+            }
+
+            float smooth = name switch
+            {
+                "WetPuddle" => 0.94f,
+                "RustedMetal" => 0.56f,
+                "RoofSlate" => 0.48f,
+                "Cobblestone" => 0.42f,
+                "MudGround" => 0.36f,
+                "Concrete" => 0.28f,
+                "Wood" => 0.24f,
+                _ => 0.20f
+            };
+            mat.SetFloat("_Smoothness", smooth);
+            if (name == "RustedMetal") mat.SetFloat("_Metallic", 0.62f);
+            EditorUtility.SetDirty(mat);
+        }
+
+        // Default base material
+        const string basePath = "Assets/Resources/Base.mat";
+        if (AssetDatabase.LoadAssetAtPath<Material>(basePath) == null)
+            AssetDatabase.CreateAsset(new Material(lit), basePath);
+    }
+
+    static void BuildRainMaterial()
+    {
+        const string path = "Assets/Resources/Rain.mat";
+        if (AssetDatabase.LoadAssetAtPath<Material>(path) != null) return;
+        var shader = Shader.Find("Universal Render Pipeline/Particles/Unlit");
+        if (shader == null) return;
+        var rain = new Material(shader);
+        var drop = AssetDatabase.LoadAssetAtPath<Texture2D>("Assets/Resources/Sprites/RainDrop.png");
+        if (drop != null) rain.SetTexture("_BaseMap", drop);
+        rain.SetColor("_BaseColor", new Color(0.55f, 0.65f, 0.80f, 0.65f));
+        AssetDatabase.CreateAsset(rain, path);
+    }
+
+    static void BuildPostProcessingProfile(string path)
+    {
+        var p = AssetDatabase.LoadAssetAtPath<VolumeProfile>(path);
+        if (p == null)
+        {
+            p = ScriptableObject.CreateInstance<VolumeProfile>();
+            AssetDatabase.CreateAsset(p, path);
+        }
+        p.components.Clear();
+
+        var tm = p.Add<Tonemapping>(true); tm.mode.value = TonemappingMode.ACES;
+        var ca = p.Add<ColorAdjustments>(true); ca.postExposure.value = 0.25f; ca.contrast.value = 18f; ca.saturation.value = -16f;
+        var bloom = p.Add<Bloom>(true); bloom.intensity.value = 0.55f; bloom.threshold.value = 1.05f;
+        var vig = p.Add<Vignette>(true); vig.intensity.value = 0.36f; vig.smoothness.value = 0.45f;
+        var fg = p.Add<FilmGrain>(true); fg.type.value = FilmGrainLookup.Thin1; fg.intensity.value = 0.16f;
+
+        foreach (var comp in p.components) AssetDatabase.AddObjectToAsset(comp, p);
+        EditorUtility.SetDirty(p);
+    }
+
+    static void ApplyIconAndSplash()
+    {
+        var icon = AssetDatabase.LoadAssetAtPath<Texture2D>("Assets/Icon.png");
+        if (icon != null)
+        {
+            var imp = AssetImporter.GetAtPath("Assets/Icon.png") as TextureImporter;
+            if (imp != null) { imp.maxTextureSize = 1024; imp.SaveAndReimport(); }
+            PlayerSettings.SetIcons(NamedBuildTarget.Unknown, new[] { icon }, IconKind.Any);
+        }
+
+        const string splashPath = "Assets/Resources/UI/SplashScreen.png";
+        if (File.Exists(splashPath))
+        {
+            var spImp = AssetImporter.GetAtPath(splashPath) as TextureImporter;
+            if (spImp != null && spImp.textureType != TextureImporterType.Sprite)
+            {
+                spImp.textureType = TextureImporterType.Sprite;
+                spImp.spriteImportMode = SpriteImportMode.Single;
+                spImp.SaveAndReimport();
+            }
+            var splashSprite = AssetDatabase.LoadAssetAtPath<Sprite>(splashPath);
+            if (splashSprite != null)
+            {
+                PlayerSettings.SplashScreen.show = true;
+                PlayerSettings.SplashScreen.showUnityLogo = false;
+                PlayerSettings.SplashScreen.backgroundColor = new Color(0.02f, 0.03f, 0.05f);
+                PlayerSettings.SplashScreen.background = splashSprite;
+            }
+        }
     }
 }

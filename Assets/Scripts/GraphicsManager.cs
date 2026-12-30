@@ -1,0 +1,235 @@
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
+
+namespace NightfallUltra
+{
+    /// <summary>
+    /// Scalable graphics presets (Low / Medium / High / Ultra), dynamic resolution scaling,
+    /// and thermal-aware throttling tuned for Snapdragon 8 Gen 3 / Adreno 750.
+    /// Uses dedicated URP assets per tier to avoid mutating read-only URP 17.0.3 properties at runtime.
+    /// </summary>
+    public class GraphicsManager : MonoBehaviour
+    {
+        public static GraphicsManager Instance { get; private set; }
+
+        public GraphicsTier currentTier = GraphicsTier.High;
+        public bool dynamicResolution = true;
+        public bool thermalAware = true;
+        public bool fogEnabled = true;
+        public bool showPerfOverlay = false;
+
+        public int resolutionIdx = 2;     // 0=60%, 1=75%, 2=90%, 3=100%
+        public int shadowDistIdx = 2;     // 0=Off, 1=22m, 2=38m, 3=65m
+        public int textureIdx = 3;        // 0=Eighth, 1=Quarter, 2=Half, 3=Full
+        public int lightsIdx = 2;         // 0=1, 1=2, 2=4, 3=8
+        public int aaIdx = 1;             // 0=Off, 1=2x, 2=4x
+        public int fpsIdx = 1;            // 0=30, 1=60
+        public int effectsIdx = 2;        // 0=Off, 1=Low, 2=Medium, 3=High
+
+        public float CurrentFps { get; private set; } = 60f;
+        public float SmoothedFrameMs { get; private set; } = 16.6f;
+        public float DynamicScale { get; private set; } = 1f;
+        public ThermalLevel CurrentThermal { get; private set; } = ThermalLevel.Nominal;
+
+        static readonly float[] ResScales = { 0.60f, 0.75f, 0.90f, 1.00f };
+        static readonly float[] ShadowDists = { 0f, 22f, 38f, 65f };
+        static readonly int[] RainRates = { 0, 350, 1100, 2400 };
+        static readonly int[][] PresetTable =
+        {
+            // res, shadDist, tex, lights, aa, fps, fx, fog
+            new[] { 0, 0, 1, 0, 0, 0, 0, 1 }, // Low
+            new[] { 1, 1, 2, 1, 1, 1, 1, 1 }, // Medium
+            new[] { 2, 2, 3, 2, 1, 1, 2, 1 }, // High
+            new[] { 3, 3, 3, 3, 2, 1, 3, 1 }, // Ultra
+        };
+
+        float dynTimer;
+        float thermalTimer;
+        float thermalScaleCap = 1f;
+        UniversalRenderPipelineAsset[] tierAssets = new UniversalRenderPipelineAsset[4];
+
+        void Awake()
+        {
+            if (Instance != null && Instance != this) { Destroy(gameObject); return; }
+            Instance = this;
+            tierAssets[0] = Resources.Load<UniversalRenderPipelineAsset>("Settings/URP_Low");
+            tierAssets[1] = Resources.Load<UniversalRenderPipelineAsset>("Settings/URP_Medium");
+            tierAssets[2] = Resources.Load<UniversalRenderPipelineAsset>("Settings/URP_High");
+            tierAssets[3] = Resources.Load<UniversalRenderPipelineAsset>("Settings/URP_Ultra");
+            LoadPrefs();
+        }
+
+        void Start()
+        {
+            Apply();
+        }
+
+        public void LoadPrefs()
+        {
+            currentTier = (GraphicsTier)Mathf.Clamp(PlayerPrefs.GetInt("gfx_tier", 2), 0, 3);
+            resolutionIdx = PlayerPrefs.GetInt("gfx_res", PresetTable[(int)currentTier][0]);
+            shadowDistIdx = PlayerPrefs.GetInt("gfx_shad", PresetTable[(int)currentTier][1]);
+            textureIdx = PlayerPrefs.GetInt("gfx_tex", PresetTable[(int)currentTier][2]);
+            lightsIdx = PlayerPrefs.GetInt("gfx_lights", PresetTable[(int)currentTier][3]);
+            aaIdx = PlayerPrefs.GetInt("gfx_aa", PresetTable[(int)currentTier][4]);
+            fpsIdx = PlayerPrefs.GetInt("gfx_fps", PresetTable[(int)currentTier][5]);
+            effectsIdx = PlayerPrefs.GetInt("gfx_fx", PresetTable[(int)currentTier][6]);
+            fogEnabled = PlayerPrefs.GetInt("gfx_fog", 1) == 1;
+            dynamicResolution = PlayerPrefs.GetInt("gfx_dynres", 1) == 1;
+            thermalAware = PlayerPrefs.GetInt("gfx_thermal", 1) == 1;
+            showPerfOverlay = PlayerPrefs.GetInt("gfx_perf", 0) == 1;
+        }
+
+        public void ApplyPreset(GraphicsTier tier)
+        {
+            currentTier = tier;
+            var p = PresetTable[(int)tier];
+            resolutionIdx = p[0];
+            shadowDistIdx = p[1];
+            textureIdx = p[2];
+            lightsIdx = p[3];
+            aaIdx = p[4];
+            fpsIdx = p[5];
+            effectsIdx = p[6];
+            fogEnabled = p[7] == 1;
+            DynamicScale = 1f;
+            Apply();
+        }
+
+        public void Apply()
+        {
+            QualitySettings.vSyncCount = 0;
+            int targetFps = fpsIdx == 0 ? 30 : 60;
+            if (thermalAware && CurrentThermal >= ThermalLevel.Critical) targetFps = 30;
+            Application.targetFrameRate = targetFps;
+
+            QualitySettings.globalTextureMipmapLimit = Mathf.Clamp(3 - textureIdx, 0, 3);
+            RenderSettings.fog = fogEnabled;
+
+            // Swap dedicated URP pipeline asset if generated by Nightfall Setup
+            var tierAsset = tierAssets[(int)currentTier];
+            if (tierAsset != null)
+            {
+                QualitySettings.renderPipeline = tierAsset;
+                GraphicsSettings.defaultRenderPipeline = tierAsset;
+            }
+
+            var urp = GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
+            if (urp != null)
+            {
+                float targetScale = ResScales[Mathf.Clamp(resolutionIdx, 0, 3)] * DynamicScale * thermalScaleCap;
+                urp.renderScale = Mathf.Clamp(targetScale, 0.50f, 1.0f);
+                urp.shadowDistance = ShadowDists[Mathf.Clamp(shadowDistIdx, 0, 3)];
+                urp.maxAdditionalLightsCount = 1 << Mathf.Clamp(lightsIdx, 0, 3);
+                urp.msaaSampleCount = 1 << Mathf.Clamp(aaIdx, 0, 2);
+            }
+
+            // World atmosphere FX scaling
+            var gm = GameManager.Instance;
+            if (gm != null)
+            {
+                if (gm.globalVolume != null) gm.globalVolume.enabled = effectsIdx > 0;
+                if (gm.rainSystem != null)
+                {
+                    var em = gm.rainSystem.emission;
+                    float thermalRainMul = CurrentThermal >= ThermalLevel.Severe ? 0.5f : 1f;
+                    em.rateOverTime = RainRates[Mathf.Clamp(effectsIdx, 0, 3)] * thermalRainMul;
+                }
+            }
+
+            foreach (var feature in Resources.FindObjectsOfTypeAll<ScriptableRendererFeature>())
+            {
+                if (feature != null && feature.name == "SSAO")
+                    feature.SetActive(effectsIdx >= 2 && CurrentThermal < ThermalLevel.Severe);
+            }
+
+            SavePrefs();
+        }
+
+        void SavePrefs()
+        {
+            PlayerPrefs.SetInt("gfx_tier", (int)currentTier);
+            PlayerPrefs.SetInt("gfx_res", resolutionIdx);
+            PlayerPrefs.SetInt("gfx_shad", shadowDistIdx);
+            PlayerPrefs.SetInt("gfx_tex", textureIdx);
+            PlayerPrefs.SetInt("gfx_lights", lightsIdx);
+            PlayerPrefs.SetInt("gfx_aa", aaIdx);
+            PlayerPrefs.SetInt("gfx_fps", fpsIdx);
+            PlayerPrefs.SetInt("gfx_fx", effectsIdx);
+            PlayerPrefs.SetInt("gfx_fog", fogEnabled ? 1 : 0);
+            PlayerPrefs.SetInt("gfx_dynres", dynamicResolution ? 1 : 0);
+            PlayerPrefs.SetInt("gfx_thermal", thermalAware ? 1 : 0);
+            PlayerPrefs.SetInt("gfx_perf", showPerfOverlay ? 1 : 0);
+        }
+
+        void Update()
+        {
+            float dt = Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.25f);
+            SmoothedFrameMs = Mathf.Lerp(SmoothedFrameMs, dt * 1000f, 0.06f);
+            CurrentFps = 1000f / Mathf.Max(SmoothedFrameMs, 0.1f);
+
+            // Dynamic resolution hysteresis loop
+            if (dynamicResolution)
+            {
+                dynTimer += dt;
+                if (dynTimer >= 1.5f)
+                {
+                    dynTimer = 0f;
+                    float goalMs = fpsIdx == 0 ? 33.3f : 16.6f;
+                    float old = DynamicScale;
+                    if (SmoothedFrameMs > goalMs * 1.12f) DynamicScale = Mathf.Max(0.62f, DynamicScale - 0.06f);
+                    else if (SmoothedFrameMs < goalMs * 0.90f) DynamicScale = Mathf.Min(1.0f, DynamicScale + 0.04f);
+                    if (Mathf.Abs(old - DynamicScale) > 0.005f) Apply();
+                }
+            }
+
+            // Thermal-aware polling (Android PowerManager API + frame-time fallback)
+            if (thermalAware)
+            {
+                thermalTimer += dt;
+                if (thermalTimer >= 5f)
+                {
+                    thermalTimer = 0f;
+                    var prev = CurrentThermal;
+                    CurrentThermal = QueryThermalLevel();
+                    thermalScaleCap = CurrentThermal switch
+                    {
+                        ThermalLevel.Moderate => 0.90f,
+                        ThermalLevel.Severe => 0.78f,
+                        ThermalLevel.Critical => 0.65f,
+                        _ => 1.0f
+                    };
+                    if (prev != CurrentThermal) Apply();
+                }
+            }
+        }
+
+        ThermalLevel QueryThermalLevel()
+        {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            try
+            {
+                using (var unityPlayer = new AndroidJavaClass("com.unity3d.player.UnityPlayer"))
+                using (var activity = unityPlayer.GetStatic<AndroidJavaObject>("currentActivity"))
+                using (var powerMgr = activity.Call<AndroidJavaObject>("getSystemService", "power"))
+                {
+                    // Android API 29+ (Q): getCurrentThermalStatus() -> 0=NONE,1=LIGHT,2=MODERATE,3=SEVERE,4=CRITICAL,5=EMERGENCY
+                    int status = powerMgr.Call<int>("getCurrentThermalStatus");
+                    if (status >= 4) return ThermalLevel.Critical;
+                    if (status == 3) return ThermalLevel.Severe;
+                    if (status >= 1) return ThermalLevel.Moderate;
+                    return ThermalLevel.Nominal;
+                }
+            }
+            catch
+            {
+                // Device/API fallback to frame pacing heuristic below
+            }
+#endif
+            if (SmoothedFrameMs > 40f) return ThermalLevel.Severe;
+            if (SmoothedFrameMs > 25f && fpsIdx == 1) return ThermalLevel.Moderate;
+            return ThermalLevel.Nominal;
+        }
+    }
+}
