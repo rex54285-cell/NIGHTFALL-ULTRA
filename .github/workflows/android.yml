@@ -14,6 +14,11 @@ on:
         options:
           - apk
           - aab
+      release_tag:
+        description: 'GitHub Release tag to attach the built file to (optional, e.g. v0.3.0)'
+        required: false
+        default: 'v0.3.0'
+        type: string
 
 permissions:
   contents: read
@@ -39,25 +44,27 @@ jobs:
     name: Build Android ARM64 (${{ github.event.inputs.build_format || 'apk' }})
     needs: validate
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           lfs: true
 
-      - name: Check Unity License Secrets
-        id: check_secrets
+      - name: Verify Unity License Secrets (fail fast — no silent skip)
         env:
           HAS_LICENSE: ${{ secrets.UNITY_LICENSE != '' }}
+          HAS_EMAIL: ${{ secrets.UNITY_EMAIL != '' }}
+          HAS_PASSWORD: ${{ secrets.UNITY_PASSWORD != '' }}
         run: |
-          if [ "$HAS_LICENSE" != "true" ]; then
-            echo "::warning::UNITY_LICENSE secret is not configured. Skipping Unity Editor compilation. See docs/SETUP_AND_BUILD.md for activation instructions."
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          if [ "$HAS_LICENSE" != "true" ] || [ "$HAS_EMAIL" != "true" ] || [ "$HAS_PASSWORD" != "true" ]; then
+            echo "::error::Unity build blocked: missing GitHub Actions secrets (UNITY_LICENSE=$HAS_LICENSE, UNITY_EMAIL=$HAS_EMAIL, UNITY_PASSWORD=$HAS_PASSWORD)."
+            echo "::error::Unity 6 (6000.0.32f1) runs inside game-ci/unity-builder@v4 and requires an activated Unity license. Add all 3 secrets under Settings -> Secrets and variables -> Actions, then re-run this workflow."
+            exit 1
           fi
+          echo "All required Unity license secrets are present."
 
       - name: Cache Unity Library
-        if: steps.check_secrets.outputs.enabled == 'true'
         uses: actions/cache@v4
         with:
           path: Library
@@ -65,8 +72,7 @@ jobs:
           restore-keys: |
             Library-Android-6000.0.32f1-
 
-      - name: Build Unity Android ARM64
-        if: steps.check_secrets.outputs.enabled == 'true'
+      - name: Build Unity 6 Android ARM64 IL2CPP Release
         uses: game-ci/unity-builder@v4
         env:
           UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
@@ -75,15 +81,45 @@ jobs:
         with:
           unityVersion: 6000.0.32f1
           targetPlatform: Android
+          buildsPath: build
+          buildName: NightfallUltra_v0.3.0
           buildMethod: ${{ github.event.inputs.build_format == 'aab' && 'BuildScript.AndroidAAB' || 'BuildScript.Android' }}
           customParameters: -buildTarget Android
           androidExportType: ${{ github.event.inputs.build_format == 'aab' && 'androidAppBundle' || 'androidPackage' }}
           allowDirtyBuild: true
 
-      - name: Upload Android Build Artifact
-        if: steps.check_secrets.outputs.enabled == 'true'
+      - name: Verify Built Artifact Exists and Is Non-Empty
+        id: verify_build
+        run: |
+          EXT="${{ github.event.inputs.build_format == 'aab' && 'aab' || 'apk' }}"
+          BUILD_FILE=$(find build/Android -type f -name "*.${EXT}" | head -n 1 || true)
+          if [ -z "$BUILD_FILE" ] || [ ! -s "$BUILD_FILE" ]; then
+            echo "::error::Expected .${EXT} output under build/Android/ was missing or empty!"
+            ls -laR build/ || true
+            exit 1
+          fi
+          ls -lh "$BUILD_FILE"
+          sha256sum "$BUILD_FILE"
+          echo "file=$BUILD_FILE" >> "$GITHUB_OUTPUT"
+          echo "ext=$EXT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Artifact (NIGHTFALL-ULTRA-APK)
         uses: actions/upload-artifact@v4
         with:
-          name: NightfallUltra-Android-ARM64-${{ github.event.inputs.build_format || 'apk' }}
-          path: build/Android/
+          name: ${{ steps.verify_build.outputs.ext == 'aab' && 'NIGHTFALL-ULTRA-AAB' || 'NIGHTFALL-ULTRA-APK' }}
+          path: ${{ steps.verify_build.outputs.file }}
           if-no-files-found: error
+
+      - name: Attach Built File to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || github.event.inputs.release_tag }}
+          BUILD_FILE: ${{ steps.verify_build.outputs.file }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || {
+            echo "::warning::Release tag '$TAG' does not exist yet; skipping release upload."
+            exit 0
+          }
+          gh release upload "$TAG" "$BUILD_FILE" --clobber
+          echo "Attached $BUILD_FILE to release $TAG."

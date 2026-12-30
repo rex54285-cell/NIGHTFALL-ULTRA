@@ -62,6 +62,10 @@ public static class BuildScript
     {
         Setup();
         EditorUserBuildSettings.buildAppBundle = false;
+        EditorUserBuildSettings.development = false;
+        EditorUserBuildSettings.allowDebugging = false;
+        EditorUserBuildSettings.androidBuildType = AndroidBuildType.Release;
+        PlayerSettings.Android.useCustomKeystore = false;
         string path = ResolveBuildPath("build/Android/NightfallUltra_v0.3.0.apk");
         RunBuild(path);
     }
@@ -71,6 +75,9 @@ public static class BuildScript
     {
         Setup();
         EditorUserBuildSettings.buildAppBundle = true;
+        EditorUserBuildSettings.development = false;
+        EditorUserBuildSettings.allowDebugging = false;
+        EditorUserBuildSettings.androidBuildType = AndroidBuildType.Release;
         string path = ResolveBuildPath("build/Android/NightfallUltra_v0.3.0.aab");
         RunBuild(path);
     }
@@ -125,6 +132,9 @@ public static class BuildScript
             EditorBuildSettings.scenes, outputPath, BuildTarget.Android, BuildOptions.None);
         if (report.summary.result != BuildResult.Succeeded)
             throw new Exception($"Android build failed: {report.summary.result} (errors: {report.summary.totalErrors})");
-        Debug.Log($"[Nightfall BuildScript] Build succeeded: {outputPath} ({report.summary.totalSize / (1024f * 1024f):F1} MB)");
+        if (!File.Exists(outputPath) || new FileInfo(outputPath).Length == 0)
+            throw new Exception($"Android build reported Succeeded, but output file is missing or empty: {outputPath}");
+        long bytes = new FileInfo(outputPath).Length;
+        Debug.Log($"[Nightfall BuildScript] Release build succeeded: {outputPath} ({bytes / (1024f * 1024f):F2} MB, {bytes} bytes)");
     }
 }
